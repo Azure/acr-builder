@@ -230,14 +230,22 @@ func (s *Store) Push(ctx context.Context, expected ocispec.Descriptor, content i
 	}
 
 	if err := s.push(ctx, expected, content); err != nil {
-		if errors.Is(err, errSkipUnnamed) {
-			return nil
+		if !errors.Is(err, errSkipUnnamed) {
+			return err
 		}
-		return err
+		// The unnamed node is discarded, but the named successors of a
+		// manifest that were deduped by content must still be restored. The
+		// manifest is not stored, so it is read from the pushed content.
+		if !s.ForceCAS {
+			if err := s.restoreDuplicates(ctx, readerFetcher(content), expected); err != nil {
+				return fmt.Errorf("failed to restore duplicated file: %w", err)
+			}
+		}
+		return nil
 	}
 
 	if !s.ForceCAS {
-		if err := s.restoreDuplicates(ctx, expected); err != nil {
+		if err := s.restoreDuplicates(ctx, s, expected); err != nil {
 			return fmt.Errorf("failed to restore duplicated file: %w", err)
 		}
 	}
@@ -287,10 +295,10 @@ func (s *Store) push(ctx context.Context, expected ocispec.Descriptor, content i
 }
 
 // restoreDuplicates restores successor files with same content but different
-// names.
+// names. The content of desc is fetched from fetcher.
 // See Store.ForceCAS for more info.
-func (s *Store) restoreDuplicates(ctx context.Context, desc ocispec.Descriptor) error {
-	successors, err := content.Successors(ctx, s, desc)
+func (s *Store) restoreDuplicates(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) error {
+	successors, err := content.Successors(ctx, fetcher, desc)
 	if err != nil {
 		return err
 	}
@@ -327,6 +335,14 @@ func (s *Store) restoreDuplicates(ctx context.Context, desc ocispec.Descriptor) 
 		}
 	}
 	return nil
+}
+
+// readerFetcher returns a fetcher that reads the content of a node being
+// pushed from r.
+func readerFetcher(r io.Reader) content.Fetcher {
+	return content.FetcherFunc(func(context.Context, ocispec.Descriptor) (io.ReadCloser, error) {
+		return io.NopCloser(r), nil
+	})
 }
 
 // Exists returns true if the described content exists.
@@ -474,17 +490,49 @@ func (s *Store) pushFile(target string, expected ocispec.Descriptor, content io.
 		return fmt.Errorf("failed to ensure directories of the target path: %w", err)
 	}
 
-	fp, err := os.Create(target)
+	// resolveWritePath only resolves symlinks in the ancestors of target, so a
+	// symlink at target itself, e.g. one planted by an earlier unpacked layer,
+	// would redirect the write outside the working directory. Replace such a
+	// symlink with a regular file, and refuse to follow one planted after this
+	// check. (GHSA-2hhj-vj64-hx3j)
+	if err := removeSymlink(target); err != nil {
+		return err
+	}
+	fp, err := createNoFollow(target, 0666)
 	if err != nil {
 		return fmt.Errorf("failed to create file %s: %w", target, err)
 	}
 
-	return s.saveFile(fp, expected, content)
+	if err := s.saveFile(fp, expected, content); err != nil {
+		// Do not leave content that failed verification, or was only partly
+		// written, at the target path, where it looks like a pulled file.
+		if removeErr := os.Remove(target); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return errors.Join(err, fmt.Errorf("failed to remove %s: %w", target, removeErr))
+		}
+		return err
+	}
+	return nil
 }
 
 // pushDir saves content matching the descriptor to the target directory.
 func (s *Store) pushDir(name, target string, expected ocispec.Descriptor, content io.Reader) (err error) {
-	if err := ensureDir(target); err != nil {
+	root, dirRel, err := s.openExtractionRoot(target)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeErr := root.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
+
+	// A symlink at target would make the directory, and everything extracted
+	// into it, resolve outside the working directory. (GHSA-2hhj-vj64-hx3j)
+	if err := removeSymlinkIn(root, dirRel); err != nil {
+		return err
+	}
+	if err := root.MkdirAll(dirRel, 0777); err != nil {
 		return fmt.Errorf("failed to ensure directories of the target path: %w", err)
 	}
 
@@ -502,10 +550,46 @@ func (s *Store) pushDir(name, target string, expected ocispec.Descriptor, conten
 	checksum := expected.Annotations[AnnotationDigest]
 	buf := bufPool.Get().(*[]byte)
 	defer bufPool.Put(buf)
-	if err := extractTarGzip(target, name, gzPath, checksum, *buf, s.PreservePermissions); err != nil {
+	if err := extractTarGzipIn(root, dirRel, target, name, gzPath, checksum, *buf, s.PreservePermissions); err != nil {
 		return fmt.Errorf("failed to extract tar to %s: %w", target, err)
 	}
 	return nil
+}
+
+// openExtractionRoot opens the directory that bounds the extraction of a
+// directory to target, and returns it with the path of target inside it.
+//
+// The bound is the working directory, not target itself: target is created
+// before the layer is read, and an entry of this or another layer can replace
+// it with a symlink in the meantime. Opening target would follow that link.
+//
+// When path traversal is allowed, target can be outside the working directory
+// and is used as the bound instead.
+func (s *Store) openExtractionRoot(target string) (*os.Root, string, error) {
+	base, err := filepath.Abs(s.workingDir)
+	if err != nil {
+		return nil, "", err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
+		if !s.AllowPathTraversalOnWrite {
+			return nil, "", ErrPathTraversalDisallowed
+		}
+		// A symlink at target would be followed by os.OpenRoot.
+		// (GHSA-2hhj-vj64-hx3j)
+		if err := removeSymlink(target); err != nil {
+			return nil, "", err
+		}
+		base, rel = target, "."
+	}
+	if err := ensureDir(base); err != nil {
+		return nil, "", fmt.Errorf("failed to ensure directories of the target path: %w", err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
 }
 
 // descriptorFromDir generates descriptor from the given directory.
@@ -672,9 +756,13 @@ func (s *Store) tempFile() (*os.File, error) {
 }
 
 // absPath returns the absolute path of the path.
+//
+// The result is always lexically clean. resolveWritePath checks the cleaned
+// path, so the path written to must be the same one: the kernel resolves ".."
+// after following symlinks, so a raw "<symlink>/.." can point elsewhere.
 func (s *Store) absPath(path string) string {
 	if filepath.IsAbs(path) {
-		return path
+		return filepath.Clean(path)
 	}
 	return filepath.Join(s.workingDir, path)
 }
@@ -692,6 +780,26 @@ func (s *Store) setClosed() {
 // ensureDir ensures the directories of the path exists.
 func ensureDir(path string) error {
 	return os.MkdirAll(path, 0777)
+}
+
+// removeSymlink removes path if it is a symlink, so that a subsequent write to
+// path does not follow it. It is a no-op if path does not exist or is not a
+// symlink.
+func removeSymlink(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("failed to remove symlink %s: %w", path, err)
+	}
+	return nil
 }
 
 // checkSymlinkEscape returns ErrPathTraversalDisallowed if resolving symlinks
