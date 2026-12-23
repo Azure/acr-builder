@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -38,10 +39,12 @@ func (s *Scanner) ObtainSourceCode(ctx context.Context, scContext string) (worki
 		return workingDir, sha, branch, err
 	}
 
-	// it might not be a GitRepo but we still query for CommitID/Branch
-	// in case if it errors out, `sha` and `branch` will be "", and we eat the errors
-	sha, _ = s.GetGitCommitID(ctx, workingDir)
-	branch, _ = s.GetGitBranchName(ctx, workingDir)
+	// Git metadata is optional, but its diagnostics are not safe to forward.
+	sha, commitErr := s.GetGitCommitID(ctx, workingDir)
+	branch, branchErr := s.GetGitBranchName(ctx, workingDir)
+	if commitErr != nil || branchErr != nil {
+		log.Print("Git metadata is unavailable")
+	}
 	return workingDir, sha, branch, nil
 }
 
