@@ -54,9 +54,9 @@ func TestGitMetadataDiagnostics(t *testing.T) {
 	scanner := &Scanner{procManager: procmanager.NewProcManager(false)}
 	for _, dir := range []string{plainDir, gitDir} {
 		logs.Reset()
-		workingDir, sha, branch, err := scanner.ObtainSourceCode(context.Background(), dir)
-		if err != nil || workingDir != dir || sha != "" || branch != "" {
-			t.Fatalf("ObtainSourceCode(%q) = (%q, %q, %q, %v)", dir, workingDir, sha, branch, err)
+		workingDir, sha, branch, sourceErr := scanner.ObtainSourceCode(context.Background(), dir)
+		if sourceErr != nil || workingDir != dir || sha != "" || branch != "" {
+			t.Fatalf("ObtainSourceCode(%q) = (%q, %q, %q, %v)", dir, workingDir, sha, branch, sourceErr)
 		}
 		if got := strings.Count(logs.String(), "Git metadata is unavailable"); got != 1 {
 			t.Fatalf("expected one fixed message, got %d: %s", got, logs.String())
@@ -66,11 +66,13 @@ func TestGitMetadataDiagnostics(t *testing.T) {
 		}
 	}
 
-	runGit("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "test")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "--allow-empty", "-m", "test")
 	runGit("branch", "-M", "metadata-test")
+	head, err := gitWithinDir(gitDir, "rev-parse", "HEAD")
+	assert.NilError(t, err)
 	logs.Reset()
 	_, sha, branch, err := scanner.ObtainSourceCode(context.Background(), gitDir)
-	if err != nil || len(sha) != 40 || branch != "metadata-test" {
+	if err != nil || sha != strings.TrimSpace(string(head)) || branch != "metadata-test" {
 		t.Fatalf("git metadata = (%q, %q, %v)", sha, branch, err)
 	}
 	if logs.Len() != 0 {
