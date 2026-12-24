@@ -4,7 +4,10 @@
 package scan
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,10 +18,75 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Azure/acr-builder/pkg/procmanager"
 	"github.com/google/go-cmp/cmp"
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
 )
+
+func TestGitMetadataDiagnostics(t *testing.T) {
+	gitDir := t.TempDir()
+	plainDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = gitDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	runGit("init", "--quiet")
+
+	var logs bytes.Buffer
+	previousLog := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previousLog)
+
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderr.Close()
+	previousStderr := os.Stderr
+	os.Stderr = stderr
+	defer func() { os.Stderr = previousStderr }()
+
+	scanner := &Scanner{procManager: procmanager.NewProcManager(false)}
+	for _, dir := range []string{plainDir, gitDir} {
+		logs.Reset()
+		workingDir, sha, branch, sourceErr := scanner.ObtainSourceCode(context.Background(), dir)
+		if sourceErr != nil || workingDir != dir || sha != "" || branch != "" {
+			t.Fatalf("ObtainSourceCode(%q) = (%q, %q, %q, %v)", dir, workingDir, sha, branch, sourceErr)
+		}
+		if got := strings.Count(logs.String(), "Git metadata is unavailable"); got != 1 {
+			t.Fatalf("expected one fixed message, got %d: %s", got, logs.String())
+		}
+		if strings.Contains(logs.String(), "fatal:") || strings.Contains(logs.String(), "ambiguous") {
+			t.Fatalf("unexpected raw Git diagnostic: %s", logs.String())
+		}
+	}
+
+	runGit("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "--allow-empty", "-m", "test")
+	runGit("branch", "-M", "metadata-test")
+	head, err := gitWithinDir(gitDir, "rev-parse", "HEAD")
+	assert.NilError(t, err)
+	logs.Reset()
+	_, sha, branch, err := scanner.ObtainSourceCode(context.Background(), gitDir)
+	if err != nil || sha != strings.TrimSpace(string(head)) || branch != "metadata-test" {
+		t.Fatalf("git metadata = (%q, %q, %v)", sha, branch, err)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("unexpected log for valid Git metadata: %s", logs.String())
+	}
+
+	raw, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 0 {
+		t.Fatalf("unexpected raw Git stderr: %s", raw)
+	}
+}
 
 func TestParseRemoteURL(t *testing.T) {
 	tests := []struct {
