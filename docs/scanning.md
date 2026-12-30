@@ -1,5 +1,9 @@
 # Scanning
 
+`acb scan` uses BuildKit's Dockerfile parser to identify top-level `FROM` and `ARG` instructions.
+It respects line continuations, heredocs, `# escape` directives and `FROM --platform` flags.
+The scanner parses the whole file, even when a target is selected. This does not change the build engine.
+
 ## Examples
 
 ### Scanning a local file
