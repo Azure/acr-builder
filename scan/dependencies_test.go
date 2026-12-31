@@ -95,6 +95,7 @@ FROM scratch
 COPY --from=base /usr/bin/scratch /usr/bin/scratch
 ENTRYPOINT [ "scratch" ]
 CMD [ ]`)
+	// Prepend a UTF-8 BOM to verify parser compatibility.
 	bomPrefixDockerfile := append([]byte{0xEF, 0xBB, 0xBF}, df...)
 	runtimeDep, buildDeps, err := resolveDockerfileDependencies(bytes.NewReader(bomPrefixDockerfile), nil, "")
 	if err != nil {
