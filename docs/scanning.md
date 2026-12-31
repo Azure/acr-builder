@@ -1,8 +1,11 @@
 # Scanning
 
-`acb scan` uses BuildKit's Dockerfile parser to identify top-level `FROM` and `ARG` instructions.
-It respects line continuations, heredocs, `# escape` directives and `FROM --platform` flags.
-The scanner parses the whole file, even when a target is selected. This does not change the build engine.
+`acb scan` uses BuildKit to parse the entire Dockerfile into an abstract syntax tree (AST),
+then resolves dependencies from top-level `FROM` and `ARG` instructions.
+
+With `--target`, [`break SCAN`](../scan/dependencies.go#L189-L191) exits the loop after the scanner
+records the target stage's base image. Later stages add no dependencies, but syntax errors in them
+can still fail the initial parse.
 
 ## Examples
 
