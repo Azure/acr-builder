@@ -6,6 +6,9 @@ package scan
 import (
 	"bytes"
 	"fmt"
+	"log"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Azure/acr-builder/pkg/image"
@@ -92,7 +95,8 @@ FROM scratch
 COPY --from=base /usr/bin/scratch /usr/bin/scratch
 ENTRYPOINT [ "scratch" ]
 CMD [ ]`)
-	bomPrefixDockerfile := append(utf8BOM, df...)
+	// Prepend a UTF-8 BOM to verify parser compatibility.
+	bomPrefixDockerfile := append([]byte{0xEF, 0xBB, 0xBF}, df...)
 	runtimeDep, buildDeps, err := resolveDockerfileDependencies(bytes.NewReader(bomPrefixDockerfile), nil, "")
 	if err != nil {
 		t.Errorf("Failed to resolve dependencies: %v", err)
@@ -129,6 +133,151 @@ func TestResolveDockerfileDependencies_WithTarget(t *testing.T) {
 		if ok := expectedBuildDeps[buildDep]; !ok {
 			t.Errorf("Unexpected build-time dependencies. Got %v which wasn't expected", buildDep)
 		}
+	}
+}
+
+func TestResolveDockerfileDependencies_Syntax(t *testing.T) {
+	tests := []struct {
+		name       string
+		dockerfile string
+		buildArgs  []string
+		target     string
+		runtime    string
+		buildtime  []string
+	}{
+		{
+			name: "continued shell text after the final stage",
+			dockerfile: `FROM alpine:3.20
+RUN echo SELECT name \
+	FROM users`,
+			runtime: "alpine:3.20",
+		},
+		{
+			name: "continued instruction containing FROM and ARG",
+			dockerfile: `FROM golang:1.26 AS build
+RUN echo select \
+	FROM example \
+	ARG tag=wrong
+ARG tag=3.20
+FROM alpine:$tag`,
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "continued FROM and ARG",
+			dockerfile: `ARG repo=golang \
+	tag=1.26
+FROM \
+	# comments are allowed between continued lines
+	$repo:$tag \
+	AS build
+FROM alpine:3.20`,
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "heredocs",
+			dockerfile: `FROM golang:1.26 AS build
+RUN <<EOF
+FROM run-body:1
+EOF
+COPY <<-"FILE" /example
+	FROM copy-body:1 AS build
+	FILE
+FROM alpine:3.20`,
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "platform flags",
+			dockerfile: `FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=linux/amd64 alpine:3.20`,
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "target reached through an alias",
+			dockerfile: `FROM --platform=linux/amd64 alpine:3.20 AS base
+FROM golang:1.26 AS build
+FROM base \
+	AS final
+FROM nginx:stable AS unused`,
+			target:    "final",
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "escape directive",
+			dockerfile: "# escape=`\n" + `FROM golang:1.26 AS build
+WORKDIR C:\
+FROM alpine:3.20`,
+			runtime:   "alpine:3.20",
+			buildtime: []string{"golang:1.26"},
+		},
+		{
+			name: "build args and first ARG default take precedence",
+			dockerfile: `arg repo=ignored
+ARG tag="3.20"
+ARG tag=ignored
+from "$repo:$tag" as final`,
+			buildArgs: []string{"repo=alpine"},
+			runtime:   "alpine:3.20",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runtime, buildtime, err := resolveDockerfileDependencies(strings.NewReader(test.dockerfile), test.buildArgs, test.target)
+			if err != nil {
+				t.Fatalf("Failed to resolve dependencies: %v", err)
+			}
+			if runtime != test.runtime {
+				t.Errorf("Unexpected runtime. Got %q, expected %q", runtime, test.runtime)
+			}
+			slices.Sort(buildtime)
+			if !slices.Equal(buildtime, test.buildtime) {
+				t.Errorf("Unexpected build-time dependencies. Got %q, expected %q", buildtime, test.buildtime)
+			}
+		})
+	}
+}
+
+func TestResolveDockerfileDependencies_DoesNotExposeInstructions(t *testing.T) {
+	const marker = "example-marker"
+	tests := []struct {
+		name       string
+		dockerfile string
+		wantErr    string
+	}{
+		{"FROM without image", "FROM --platform=" + marker, "line 1"},
+		{"FROM without AS", "FROM alpine " + marker, "line 1"},
+		{"FROM without alias", "\nFROM " + marker + " AS", "line 2"},
+		{"ARG without name", "FROM alpine\nARG", "line 2"},
+		{"parser error", "FROM alpine\nENV A=1 " + marker, "line 2"},
+		{"unterminated heredoc", "FROM alpine\nRUN <<EOF\n" + marker, "line 2"},
+		{"no FROM", "RUN " + marker, "unexpected dockerfile format"},
+		{"extra FROM operands", "FROM alpine AS final " + marker, ""},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			defaultOutput := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(defaultOutput)
+
+			_, _, err := resolveDockerfileDependencies(strings.NewReader(test.dockerfile), nil, "")
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Failed to resolve dependencies: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("Unexpected error. Got %v, expected it to contain %q", err, test.wantErr)
+			}
+			if output := fmt.Sprintf("%+v\n%s", err, logs.String()); strings.Contains(output, marker) {
+				t.Errorf("Instruction text was exposed: %s", output)
+			}
+		})
 	}
 }
 
